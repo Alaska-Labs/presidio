@@ -1,3 +1,5 @@
+FROM ghcr.io/astral-sh/uv:0.11.15@sha256:e590846f4776907b254ac0f44b5b380347af5d90d668138ca7938d1b0c2f98d3 AS uv
+
 FROM python:3.13.13-slim@sha256:2ba73a4dc380f21137fc75296abfa2add90b51fd10b609ce530b40cc097269b1
 
 ARG NLP_CONF_FILE
@@ -20,7 +22,9 @@ COPY ${NLP_CONF_FILE} /app/${NLP_CONF_FILE}
 
 WORKDIR /app
 
+# Apply OS security updates, then install the OCR and image tools.
 RUN apt-get update \
+  && apt-get upgrade -y \
   && apt-get install build-essential tesseract-ocr ffmpeg libsm6 libxext6 curl --no-install-recommends -y \
   && rm -rf /var/lib/apt/lists/* \
   && tesseract -v
@@ -28,8 +32,9 @@ RUN apt-get update \
 COPY ./pyproject.toml ./uv.lock /app/
 # Install exactly the locked dependency graph (main + server extra, no dev
 # group); the project itself is run from the copied source, not installed.
-RUN pip install uv==0.11.6 \
-    && uv sync --locked --no-cache --no-default-groups --extra server --no-install-project
+# uv is mounted from a pinned image for this step only, so it never lands in a layer.
+RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv sync --locked --no-cache --no-default-groups --extra server --no-install-project
 
 # Install spaCy model during build (as root) so it's available to non-root user at runtime
 RUN python -m spacy download en_core_web_lg
