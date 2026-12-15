@@ -1,0 +1,138 @@
+name: Publish images
+
+# Builds the analyzer, anonymizer and image-redactor images from this fork, scans
+# them with Google Artifact Analysis, and pushes the ones that pass to our Artifact
+# Registry repository. Deploys are separate: Terraform pins each Cloud Run service
+# to a digest, and the job summary prints the digests to copy into it.
+#
+# Configuration (repository variables; the job is skipped when they are unset, so
+# the workflow is inert in other forks and upstream):
+#   GAR_REPOSITORY                  e.g. us-east4-docker.pkg.dev/<project>/presidio
+#   GCP_WORKLOAD_IDENTITY_PROVIDER  projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+#   GCP_PUBLISHER_SERVICE_ACCOUNT   service account allowed to push to GAR_REPOSITORY
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'presidio-analyzer/**'
+      - 'presidio-anonymizer/**'
+      - 'presidio-image-redactor/**'
+      - '.github/workflows/publish-images.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish ${{ matrix.image }}
+    # A manual run from another branch would publish that branch's code.
+    if: github.ref == 'refs/heads/main' && vars.GAR_REPOSITORY != ''
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      # Signs in to Google Cloud with GitHub's OIDC token (Workload Identity Federation).
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [presidio-analyzer, presidio-anonymizer, presidio-image-redactor]
+    env:
+      IMAGE: ${{ matrix.image }}
+      REPOSITORY: ${{ vars.GAR_REPOSITORY }}
+      # Fail the job, and push nothing, when the scan finds a vulnerability at this
+      # severity that has a fix available.
+      BLOCKING_SEVERITY: CRITICAL
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.0
+        with:
+          persist-credentials: false
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_PUBLISHER_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          # Needed to scan a local image before it is pushed.
+          install_components: local-extract
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Compute tags
+        id: tags
+        run: |
+          set -eu
+          version=$(grep -m 1 '^version' "${IMAGE}/pyproject.toml" | cut -d'"' -f2)
+          echo "version_tag=${version}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build ${{ matrix.image }}
+        env:
+          VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+        run: |
+          set -eu
+          # linux/amd64 only: Cloud Run runs amd64. --load keeps the image local so
+          # it is scanned before anything is pushed.
+          docker buildx build \
+            --platform linux/amd64 \
+            --file "./${IMAGE}/Dockerfile" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "${REPOSITORY}/${IMAGE}:${VERSION_TAG}" \
+            --tag "${REPOSITORY}/${IMAGE}:sha-${GITHUB_SHA}" \
+            --load \
+            "./${IMAGE}"
+
+      - name: Scan ${{ matrix.image }}
+        env:
+          VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+        run: |
+          set -eu
+          # Scans the local image; only its package list is sent to Google, and the
+          # results are kept in the US multi-region.
+          scan=$(gcloud artifacts docker images scan "${REPOSITORY}/${IMAGE}:${VERSION_TAG}" \
+            --location us --format 'value(response.scan)')
+          gcloud artifacts docker images list-vulnerabilities "${scan}" --format json > vulnerabilities.json
+
+          blocking=$(jq --arg sev "${BLOCKING_SEVERITY}" \
+            '[.[] | select(.vulnerability.effectiveSeverity == $sev and .vulnerability.fixAvailable == true)]' \
+            vulnerabilities.json)
+          {
+            echo "### ${IMAGE} scan"
+            echo
+            echo "| Severity | Findings |"
+            echo "|---|---|"
+            jq -r 'group_by(.vulnerability.effectiveSeverity)[] | "| \(.[0].vulnerability.effectiveSeverity) | \(length) |"' vulnerabilities.json
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          count=$(echo "${blocking}" | jq length)
+          if [ "${count}" -gt 0 ]; then
+            echo "${blocking}" | jq -r '.[] | "::error::\(.vulnerability.shortDescription // .noteName) (\(.vulnerability.packageIssue[0].affectedPackage // "unknown package")) has a fix available"'
+            echo "${count} fixable ${BLOCKING_SEVERITY} finding(s); not pushing." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Push ${{ matrix.image }}
+        env:
+          VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+        run: |
+          set -eu
+          gcloud auth configure-docker "$(echo "${REPOSITORY}" | cut -d/ -f1)" --quiet
+          docker push --all-tags "${REPOSITORY}/${IMAGE}"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "${REPOSITORY}/${IMAGE}:${VERSION_TAG}" | cut -d@ -f2)
+          {
+            echo "Pushed \`${REPOSITORY}/${IMAGE}:${VERSION_TAG}\`"
+            echo
+            echo "Digest for Terraform: \`${digest}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
