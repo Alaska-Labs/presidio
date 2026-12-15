@@ -1,0 +1,73 @@
+name: Upstream sync check
+
+# Weekly: counts the commits on data-privacy-stack/presidio main that this fork
+# does not have yet, and keeps one open issue listing them. Merging stays a
+# reviewed PR (see FORK.md): upstream changes touch workflows and detection
+# behavior, which should not land on main unreviewed.
+
+on:
+  schedule:
+    - cron: '0 14 * * 1' # Mondays 14:00 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  UPSTREAM_URL: https://github.com/data-privacy-stack/presidio.git
+  ISSUE_TITLE: Sync from upstream Presidio
+
+jobs:
+  check:
+    # Only in a fork that publishes our images, not upstream or other forks.
+    if: github.repository != 'data-privacy-stack/presidio' && vars.GAR_REPOSITORY != ''
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare with upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git fetch --quiet "${UPSTREAM_URL}" main
+          behind=$(git rev-list --count HEAD..FETCH_HEAD)
+          existing=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open \
+            --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number // empty')
+
+          if [ "${behind}" -eq 0 ]; then
+            echo "Up to date with upstream."
+            if [ -n "${existing}" ]; then
+              gh issue close "${existing}" --repo "${GITHUB_REPOSITORY}" --comment "Up to date with upstream."
+            fi
+            exit 0
+          fi
+
+          {
+            echo "This fork is **${behind}** commit(s) behind upstream \`main\`."
+            echo
+            echo "To sync, on a branch:"
+            echo
+            echo '```bash'
+            echo "git fetch ${UPSTREAM_URL} main"
+            echo "git merge FETCH_HEAD"
+            echo '```'
+            echo
+            echo "then open a PR into \`main\`. See FORK.md."
+            echo
+            echo "| Commit | Subject |"
+            echo "|---|---|"
+            git log --no-merges --format='| %h | %s |' HEAD..FETCH_HEAD | head -100
+          } > body.md
+
+          if [ -n "${existing}" ]; then
+            gh issue edit "${existing}" --repo "${GITHUB_REPOSITORY}" --body-file body.md
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${ISSUE_TITLE}" --body-file body.md
+          fi
