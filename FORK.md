@@ -32,6 +32,21 @@ Actions > Variables) and a `production` environment limited to `main`:
 Without `GAR_REPOSITORY` the workflow does nothing, so it is inert upstream and
 in other forks.
 
+## Workflows
+
+Kept from upstream:
+
+- `ci.yml`: lint, dependency review, unit tests on every supported Python, and
+  the end-to-end tests against freshly built images.
+- `codeql-analysis.yml`: code scanning.
+
+Removed, because they publish as upstream or only serve upstream's project:
+`release.yml` (PyPI and upstream's GHCR images), `release-docs.yml` (upstream's
+docs site), `defender-for-devops.yml` (Microsoft's scanner bundle, which also
+downloads Trivy), `label-areas.yml`, `label-external.yml` (with `labeler.yml`) and
+`github-repo-stats.yml`. When an upstream sync touches one of them, git reports a
+modify/delete conflict: keep the deletion with `git rm <file>`.
+
 ## Dependencies
 
 Dependency and base-image updates come from Dependabot (`.github/dependabot.yml`,
@@ -51,5 +66,6 @@ git fetch https://github.com/data-privacy-stack/presidio.git main
 git merge FETCH_HEAD
 ```
 
-Review the PR for changes to detection behavior (patterns, scores, context
+Resolve conflicts on the removed workflows by keeping them removed (see
+Workflows). Review the PR for changes to detection behavior (patterns, scores, context
 words) before merging; after merge, the publish workflow builds new images.
