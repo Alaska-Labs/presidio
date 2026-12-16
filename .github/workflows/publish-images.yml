@@ -42,6 +42,11 @@ jobs:
       fail-fast: false
       matrix:
         image: [presidio-analyzer, presidio-anonymizer, presidio-image-redactor]
+        include:
+          # The analyzer loads the clinical recognizer registry instead of the
+          # default one. See FORK.md, "Analyzer recognizers".
+          - image: presidio-analyzer
+            build_arg: RECOGNIZER_REGISTRY_CONF_FILE=presidio_analyzer/conf/clinical_recognizers.yaml
     env:
       IMAGE: ${{ matrix.image }}
       REPOSITORY: ${{ vars.GAR_REPOSITORY }}
@@ -79,6 +84,7 @@ jobs:
       - name: Build ${{ matrix.image }}
         env:
           VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+          BUILD_ARG: ${{ matrix.build_arg }}
         run: |
           set -eu
           # linux/amd64 only: Cloud Run runs amd64. --load keeps the image local so
@@ -86,6 +92,7 @@ jobs:
           docker buildx build \
             --platform linux/amd64 \
             --file "./${IMAGE}/Dockerfile" \
+            ${BUILD_ARG:+--build-arg "${BUILD_ARG}"} \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --tag "${REPOSITORY}/${IMAGE}:${VERSION_TAG}" \

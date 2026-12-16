@@ -32,6 +32,29 @@ Actions > Variables) and a `production` environment limited to `main`:
 Without `GAR_REPOSITORY` the workflow does nothing, so it is inert upstream and
 in other forks.
 
+## Analyzer recognizers
+
+The analyzer image we publish loads
+`presidio-analyzer/presidio_analyzer/conf/clinical_recognizers.yaml` instead of
+`default_recognizers.yaml`: `publish-images.yml` passes it as the
+`RECOGNIZER_REGISTRY_CONF_FILE` build argument. The file loads the same stock
+recognizers as the default for English, and adds patterns for identifiers in
+clinical documents: labelled record numbers, clinician names, US addresses,
+labelled and vanity phone numbers, CLIA numbers and laboratory names. Each added
+recognizer has its own entity type, so a caller selects them with the analyzer's
+`entities` parameter. The comments at the top of the file give the conventions
+that its patterns follow.
+
+- `tests/test_clinical_recognizers.py` fails when the stock part of the file and
+  `default_recognizers.yaml` differ. When an upstream sync changes the default
+  list, make the same change in the clinical file.
+- The file holds generic patterns only. Lists of names, facilities or payers
+  belong to the caller, which sends them with each request as ad-hoc
+  recognizers. This repository is public.
+- The image redactor does not use this file: it builds its analyzer with the
+  package defaults. The end-to-end tests in `ci.yml` build the analyzer with the
+  default registry too, so only the unit tests cover the clinical file.
+
 ## Workflows
 
 Kept from upstream:

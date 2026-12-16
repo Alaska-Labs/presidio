@@ -1,0 +1,350 @@
+# Recognizer registry for clinical documents: lab reports, imaging reports,
+# referral letters and progress notes exported from an EHR.
+#
+# It loads the same stock recognizers as default_recognizers.yaml for English,
+# and adds patterns for identifiers that these documents carry and the stock
+# recognizers miss: labelled record numbers, clinician names next to a role
+# label or a credential, US street addresses, labelled and vanity phone
+# numbers, CLIA laboratory numbers and laboratory or practice names.
+#
+# Each added recognizer has its own entity type, so a caller selects them with
+# the analyzer's ``entities`` parameter, and a result's entity type says which
+# rule found it. Callers that do not send ``entities`` get every type below.
+#
+# To use it, set RECOGNIZER_REGISTRY_CONF_FILE to
+# presidio_analyzer/conf/clinical_recognizers.yaml (the analyzer Dockerfile
+# takes it as a build argument of the same name).
+#
+# Conventions for the added patterns:
+#
+# - Case. The loader applies global_regex_flags (26: IGNORECASE, MULTILINE,
+#   DOTALL) to every pattern, so each added pattern states its own case rule
+#   with a scoped flag: (?-i:...) where a capital letter is part of the shape
+#   (a name, a street word, a state code), (?i:...) where case does not matter
+#   (a label such as "MRN" or "Signed by").
+# - Labels. Where a label introduces the value ("MRN:", "Phone:", "Signed
+#   by:"), the pattern matches the label and then \K, so only the value is
+#   tagged and the label stays in the text to say what was removed.
+# - Scores. A score follows how specific the shape is, in the bands the
+#   predefined recognizers use: 0.3 for a weak shape such as "LEE, A", 0.4 or
+#   0.5 for a distinctive shape, 0.6 for a value after its label. A
+#   score_threshold of 0.3 or less keeps every match.
+# - Words. A capitalised word is at most 64 characters, so a long run such as
+#   "A-A-A-..." costs each pattern linear time, not quadratic.
+# - Whitespace. Long patterns use (?x), so spaces and newlines in them are
+#   ignored; a literal space is written [ ] and a literal number sign \#.
+
+supported_languages:
+  - en
+global_regex_flags: 26
+
+recognizers:
+  # Stock recognizers, as default_recognizers.yaml loads them for English.
+  # tests/test_clinical_recognizers.py fails if the two lists drift apart.
+  - name: CreditCardRecognizer
+    supported_languages:
+    - language: en
+      context: [credit, card, visa, mastercard, cc, amex, discover, jcb, diners, maestro, instapayment]
+    type: predefined
+
+  - name: UsBankRecognizer
+    type: predefined
+    country_code: us
+
+  - name: UsLicenseRecognizer
+    type: predefined
+    country_code: us
+
+  - name: UsItinRecognizer
+    type: predefined
+    country_code: us
+
+  - name: UsPassportRecognizer
+    type: predefined
+    country_code: us
+
+  - name: UsSsnRecognizer
+    type: predefined
+    country_code: us
+
+  - name: NhsRecognizer
+    type: predefined
+    country_code: uk
+
+  - name: CryptoRecognizer
+    type: predefined
+
+  - name: DateRecognizer
+    type: predefined
+
+  - name: EmailRecognizer
+    type: predefined
+
+  - name: IbanRecognizer
+    type: predefined
+
+  - name: IpRecognizer
+    type: predefined
+
+  - name: MedicalLicenseRecognizer
+    type: predefined
+    country_code: us
+
+  - name: MacAddressRecognizer
+    type: predefined
+
+  - name: UuidRecognizer
+    type: predefined
+
+  - name: PhoneRecognizer
+    type: predefined
+
+  - name: UrlRecognizer
+    type: predefined
+
+  # A record, chart, account or patient ID number, only after a label that
+  # says so. Bare digit runs of the same length are clinical codes (a 7-digit
+  # RxNorm code, a 10-digit NDC) far more often than identifiers, so the label
+  # is required. The pattern accepts two shapes:
+  # - 6 to 10 digits, right after the label or on the next line:
+  #   "MRN123456", "Chart No. 1234567", "Account Number:" then a line break.
+  # - Up to four letters, then 5 to 12 digits, on the label's line:
+  #   "Patient ID: AB12345", "Acct# 123456789012".
+  # The shapes are not mixed: five digits on the line after "chart" are more
+  # often a procedure code than a record number.
+  - name: RecordNumberRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: RECORD_NUMBER
+    patterns:
+      - name: Labelled record number (strong)
+        score: 0.6
+        regex: |-
+          (?x)(?i:
+            \b(?:mrn|medical[ ]record|account|acct|chart)
+            (?:\s*(?:number|num|no|\#)\.?)?\s*(?:[:\#]\s*)?
+            \K\d{6,10}\b
+          |
+            \b(?:patient\s+id|mrn|medical[ ]record|acct|account|chart)\b
+            (?:\s+(?:number|no|num)\b)?[ \t.\#:-]*
+            \K[A-Z]{0,4}\d{5,12}\b
+          )
+
+  # A clinician's name after a role or signature label: "Signed by: Dr. Ann
+  # Lee, MD", "Ordering Provider: Lee, Ann". One-word labels ("Physician",
+  # "Provider") need a colon or number sign after them, or an all-caps heading
+  # such as "PHYSICIAN NOTES" would tag the next word. The name is up to four
+  # capitalised words on one line, with an optional "Dr" and credential.
+  - name: ClinicianLabeledRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: CLINICIAN_LABELED
+    patterns:
+      - name: Labelled clinician name (strong)
+        score: 0.6
+        regex: |-
+          (?x)
+          (?:
+            (?i:
+              referring[ ]physician|ordering[ ]physician|ordering[ ]provider
+              |requesting[ ]physician|attending[ ]physician|rendering[ ]provider
+              |rendering[ ]physician|reading[ ]physician|reported[ ]by|read[ ]by
+              |interpreted[ ]by|dictated[ ]by|transcribed[ ]by
+              |electronically[ ]signed[ ]by|signed[ ]by|esigned[ ]by|verified[ ]by
+              |reviewed[ ]by|performed[ ]by|authorized[ ]by|approved[ ]by
+              |primary[ ]care[ ]physician|referred[ ]by|ordered[ ]by|copies[ ]to
+              |copy[ ]to
+            )
+            \s*(?:[:\#]\s*)?
+          |
+            (?i:
+              attending|radiologist|pathologist|physician|provider|clinician
+              |technologist|sonographer
+            )
+            \s*[:\#]\s*
+          )
+          \K
+          (?-i:
+            (?:Dr\.?[ \t]+)?
+            [A-Z][A-Za-z'\-]{1,63}
+            (?:[ \t]*,[ \t]*[A-Z][A-Za-z'\-]{1,63})?
+            (?:[ \t]+[A-Z][A-Za-z'\-]{1,63}){0,2}
+            (?:[ \t]*(?:,[ \t]*)?(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|PA-?C?|R\.?N\.?|R\.?T\.?|Ph\.?D\.?))?
+          )
+
+  # A capitalised word right before a credential: "Lee MD", "Lee, PA-C". Only
+  # the word is tagged, and a credential is never taken as the name, so "Lee,
+  # MD, PhD" tags only "Lee". A bare DO or RT is not a credential here, because
+  # "TO DO" and "RT HIP" are ordinary clinical text.
+  - name: ClinicianCredentialRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: CLINICIAN_CREDENTIAL
+    patterns:
+      - name: Name before a credential (medium)
+        score: 0.5
+        regex: |-
+          (?x)(?-i:
+            \b
+            (?!(?:M\.?D\.?|D\.O\.?|Ph\.?D\.?|N\.?P\.?|PA-?C|R\.?N\.?)(?![A-Za-z'\-]))
+            [A-Z][A-Za-z'\-]{1,63}
+            (?=\s*(?:,\s*)?(?:M\.?D\.?|D\.O\.?|Ph\.?D\.?|N\.?P\.?|PA-?C|R\.?N\.?)\b)
+          )
+
+  # A surname and an initial, the way a signature line abbreviates a name:
+  # "LEE, A". Only the surname is tagged. This shape also fits ordinary text
+  # ("Plan, A"), so its score is weak.
+  - name: ClinicianInitialRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: CLINICIAN_INITIAL
+    patterns:
+      - name: Surname before an initial (weak)
+        score: 0.3
+        regex: |-
+          (?-i:\b[A-Z][A-Za-z'\-]{2,63}(?=,\s?[A-Z]\b))
+
+  # US postal addresses. Street words and the street type must be capitalised
+  # or all caps: in lower case, "300 mg tablet starting" and "3 views ct" read
+  # as addresses. A street type must be a whole word ("123 Oak Dr" is not taken
+  # from "123 Oak Drive"), and at least one street name word must come before
+  # it, so "3 CT scans" is not an address. State codes are the 50 USPS codes.
+  # Street suffixes: USPS Publication 28, appendix C1.
+  - name: UsAddressRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: US_ADDRESS
+    country_code: us
+    patterns:
+      # "1234 E Oak Dr, Suite 5", "88 SOUTHERN AVE". When the unit is "#" and a
+      # number, and a date runs straight into it ("Oak Dr # 3/ 04/2024"), the
+      # match takes the rest of the date too, so no part of it is left behind.
+      - name: Street address (medium)
+        score: 0.5
+        regex: |-
+          (?x)(?-i:
+            \b\d{1,6}\s+
+            (?:[NSEW]\.?\s+)?
+            (?:[A-Z0-9][\w.'-]{0,63}\s+){1,4}
+            (?:Boulevard|BOULEVARD|Highway|HIGHWAY|Parkway|PARKWAY|Terrace|TERRACE
+              |Avenue|AVENUE|Circle|CIRCLE|Square|SQUARE|Street|STREET
+              |Court|COURT|Drive|DRIVE|Place|PLACE|Lane|LANE|Road|ROAD
+              |Blvd|BLVD|Pkwy|PKWY|Ave|AVE|Cir|CIR|Hwy|HWY|Ter|TER|Way|WAY
+              |Ct|CT|Dr|DR|Ln|LN|Pl|PL|Rd|RD|Sq|SQ|St|ST)\b\.?
+            (?:
+              \s*(?:,\s*)?
+              (?:
+                (?i:Suite|Ste|Unit|Rm|Room)\s*[\w-]+
+              |
+                \#\s*(?:\d+(?![\w-])(?:[ \t]*/[ \t]*\d{1,2}/\d{4}\b(?![./-]\d))?|[\w-]+)
+              )
+            )?
+          )
+      # "450 Market #12": a street name without a type, then a unit number.
+      - name: Street address with unit number (medium)
+        score: 0.4
+        regex: |-
+          (?x)(?-i:
+            \b\d{2,6}\s+
+            (?:[NSEW]\.?\s+)?
+            [A-Z][A-Za-z.'-]{1,63}(?:\s+[A-Z][A-Za-z.'-]{1,63}){0,3}
+            \s+\#\s*\d+\b
+            (?:[ \t]*/[ \t]*\d{1,2}/\d{4}\b(?![./-]\d))?
+          )
+      # "Fairview, IL 60000", "Glen Haven IL 60000-1234".
+      - name: City, state and ZIP code (strong)
+        score: 0.6
+        regex: |-
+          (?x)(?-i:
+            \b[A-Z][A-Za-z.'-]{1,63}(?:\s+[A-Z][A-Za-z.'-]{1,63}){0,3}
+            ,?\s+
+            (?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI
+              |MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT
+              |VT|VA|WA|WV|WI|WY)\.?
+            \s+\d{5}(?:-\d{4})?\b
+          )
+      # ", IL 60000" when the city before it is not capitalised words. The comma
+      # is required: CT, OR, IN, PA and MD are also words and modality names, and
+      # "CT 12345" is a scan with a number. Only the state and ZIP are tagged.
+      - name: State and ZIP code after a comma (medium)
+        score: 0.5
+        regex: |-
+          (?x)(?-i:
+            ,\s{0,2}
+            \K
+            (?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI
+              |MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT
+              |VT|VA|WA|WV|WI|WY)\.?
+            \s{0,2}\d{5}(?:-\d{4})?\b
+          )
+      # A suite on a line of its own: "Suite 200", "Ste. B-12". "Unit" is left
+      # out because an insulin dose reads "20 Unit 1 time daily"; a unit after a
+      # street is taken by the street address pattern.
+      - name: Suite number (weak)
+        score: 0.3
+        regex: |-
+          (?i:\b(?:Suite|Ste)\.?\s*[A-Z]?-?\d+[A-Z]?\b)
+
+  # A 10-digit North American number after a phone or fax label. Only the
+  # number is tagged.
+  - name: PhoneLabeledRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: PHONE_LABELED
+    country_code: us
+    patterns:
+      - name: Labelled phone number (strong)
+        score: 0.6
+        regex: |-
+          (?x)
+          (?i:\b(?:phone|fax|ph|tel|telephone)\s*(?:[:\#]\s*)?)
+          \K
+          (?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}
+
+  # A vanity number: "555-AID-LINE", "555.GO.CARE". Separators are required
+  # and must not be spaces ("100 MG DAILY"), and a dose unit in the first letter
+  # group ("100-MG-DAILY", "2-TAB-DAILY") is not a phone number.
+  - name: PhoneVanityRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: PHONE_VANITY
+    country_code: us
+    patterns:
+      - name: Vanity phone number (medium)
+        score: 0.4
+        regex: |-
+          (?x)(?-i:
+            \b\d{3}[-.]
+            (?!(?:MG|MGS|MCG|ML|MEQ|GM|IU|UNIT|UNITS|TAB|TABS|CAP|CAPS|PO)[-.])
+            [A-Z]{2,4}[-.][A-Z]{3,5}\b
+          )
+
+  # A CLIA laboratory certificate number: two digits, the letter D, seven
+  # digits. CMS assigns it to every US laboratory that tests human specimens.
+  - name: CliaRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: CLIA
+    country_code: us
+    patterns:
+      - name: CLIA number (medium)
+        score: 0.5
+        regex: |-
+          (?-i:\b\d{2}D\d{7}\b)
+
+  # A laboratory or practice name: one to five capitalised words, then
+  # Diagnostics, Laboratories, Laboratory, Labs, Orthopaedics or Orthopedics.
+  # Imaging, radiology and hospital are left out: they are clinical words too
+  # often.
+  - name: OrgSuffixRecognizer
+    type: custom
+    supported_language: en
+    supported_entity: ORG_SUFFIX
+    patterns:
+      - name: Laboratory or practice name (weak)
+        score: 0.3
+        regex: |-
+          (?x)(?-i:
+            \b(?:[A-Z][A-Za-z&.'-]{1,63}\s+){1,5}
+            (?i:Diagnostics|Laboratories|Laboratory|Labs|Orthopaedics|Orthopedics)\b
+          )
